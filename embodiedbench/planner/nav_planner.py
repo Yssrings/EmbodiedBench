@@ -4,6 +4,7 @@ import os
 import numpy as np
 import cv2
 import json
+from datetime import datetime
 # import lmdeploy
 # from lmdeploy import pipeline, GenerationConfig, PytorchEngineConfig
 from openai import OpenAI
@@ -222,6 +223,65 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
         self.planner_steps = 0
         self.output_json_error = 0
 
+    def _content_texts(self, messages):
+        texts = []
+        for entry in messages:
+            for content_item in entry.get("content", []):
+                if content_item.get("type") == "text":
+                    texts.append(content_item.get("text", ""))
+        return texts
+
+    def _observation_for_log(self, obs):
+        if isinstance(obs, (str, int, float, bool)) or obs is None:
+            return obs
+        if isinstance(obs, (list, tuple)):
+            return [self._observation_for_log(item) for item in obs]
+        if isinstance(obs, dict):
+            return {key: self._observation_for_log(value) for key, value in obs.items()}
+        return repr(obs)
+
+    def _append_raw_output_log(self, obs, user_instruction, prompt, messages, raw_output, action, valid):
+        log_path = os.environ.get("EMBODIEDBENCH_RAW_OUTPUT_LOG")
+        if not log_path:
+            return
+
+        action_for_log = action
+        if isinstance(action, np.ndarray):
+            action_for_log = action.tolist()
+        elif isinstance(action, np.integer):
+            action_for_log = int(action)
+
+        record = {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "model_name": self.model_name,
+            "model_type": self.model_type,
+            "planner_step": self.planner_steps,
+            "n_shot": self.n_shot,
+            "chat_history": self.chat_history,
+            "language_only": self.language_only,
+            "multiview": self.multiview,
+            "multistep": self.multistep,
+            "visual_icl": self.visual_icl,
+            "user_instruction": user_instruction,
+            "observation": self._observation_for_log(obs),
+            "action_history": self.episode_act_feedback,
+            "prompt": prompt,
+            "message_texts": self._content_texts(messages),
+            "raw_output": raw_output,
+            "parsed_valid": valid,
+            "parsed_action": action_for_log,
+            "output_json_error": self.output_json_error,
+        }
+
+        try:
+            log_dir = os.path.dirname(log_path)
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception as e:
+            logger.warning(f"Failed to write raw model output log to {log_path}: {e}")
+
     def language_to_action(self, output_text):
         pattern = r'\*\*\d+\*\*'
         match = re.search(pattern, output_text)
@@ -264,6 +324,15 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
         logger.debug(f"Model Output:\n{out}\n")
         self.planner_steps += 1
         action, valid = self.json_to_action(out)
+        self._append_raw_output_log(
+            obs=obs,
+            user_instruction="",
+            prompt=prompt,
+            messages=[{"content": [{"type": "text", "text": prompt}]}],
+            raw_output=out,
+            action=action,
+            valid=valid,
+        )
         if valid:
             return action, out
         else:
@@ -305,9 +374,13 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             out = self.model.respond(messages_to_send)
         except Exception as e:
             print(e)
-            if 'qwen' in self.model_name:
+            if (
+                'qwen' in self.model_name.lower()
+                and os.environ.get("EMBODIEDBENCH_RANDOM_ON_QWEN_ERROR", "0") == "1"
+            ):
                 return -2,'''{"visual_state_description":"qwen model generate empty action due to inappropriate content check", "reasoning_and_reflection":"invalid json, random action",
                    "language_plan":"invalid json, random action"}'''
+            raise
 
         if self.chat_history:
             self.episode_messages.append(
@@ -319,6 +392,15 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             
         logger.debug(f"Model Output:\n{out}\n")
         action, valid = self.json_to_action(out)
+        self._append_raw_output_log(
+            obs=obs,
+            user_instruction=user_instruction,
+            prompt=prompt,
+            messages=messages_to_send,
+            raw_output=out,
+            action=action,
+            valid=valid,
+        )
         self.planner_steps += 1
         if valid:
             return action, out
@@ -336,4 +418,3 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
 
 
         
-

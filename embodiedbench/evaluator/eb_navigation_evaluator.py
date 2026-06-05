@@ -79,9 +79,12 @@ class EB_NavigationEvaluator():
             print(f"Instruction: {user_instruction}")
             self.planner.reset()
             done = False
+            step_failures = 0
+            max_step_retries = int(os.environ.get("EMBODIEDBENCH_MAX_STEP_RETRIES", "2"))
             while not done:
                 try:
                     action, reasoning = self.planner.act(img_path, user_instruction)
+                    step_failures = 0
                     print(f"Planner Output Action: {action}")
                     reasoning = json.loads(reasoning)
                     if type(action) == list:
@@ -114,9 +117,20 @@ class EB_NavigationEvaluator():
                         episode_info['reward'].append(reward)
 
                 except Exception as e:
+                    step_failures += 1
+                    logger.exception(
+                        "Planner step failed (%s/%s retries used)",
+                        step_failures,
+                        max_step_retries,
+                    )
+                    if step_failures > max_step_retries:
+                        raise RuntimeError(
+                            f"Planner failed {step_failures} consecutive times; "
+                            "stopping this run instead of retrying forever."
+                        ) from e
                     sleep(1)
                     print(e)
-                    print("retrying...")
+                    print(f"retrying ({step_failures}/{max_step_retries})...")
 
 
             # evaluation metrics
@@ -170,6 +184,5 @@ if __name__ == '__main__':
     }
     evaluator = EB_NavigationEvaluator(config)
     evaluator.evaluate_main()
-
 
 

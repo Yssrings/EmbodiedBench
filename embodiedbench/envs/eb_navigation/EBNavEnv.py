@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import math
-from ai2thor.platform import CloudRendering
+from ai2thor.platform import Linux64
 from embodiedbench.envs.eb_navigation.utils import draw_target_box, draw_boxes
 from embodiedbench.main import logger
 import copy
@@ -56,7 +56,7 @@ class EBNavigationEnv(gym.Env):
             "width": self.resolution,
             "height": self.resolution,
             "fieldOfView": fov,
-            "platform": CloudRendering
+            "platform": Linux64
         }
         self.env = ai2thor.controller.Controller(**self.config)
 

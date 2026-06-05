@@ -2,20 +2,37 @@ import json
 import sys
 import os
 import base64
-import anthropic
-import google.generativeai as genai
+import httpx
 from openai import OpenAI
 import typing_extensions as typing
-import lmdeploy
-from lmdeploy import pipeline, GenerationConfig, PytorchEngineConfig
 from embodiedbench.planner.planner_config.generation_guide import llm_generation_guide, vlm_generation_guide
 from embodiedbench.planner.planner_config.generation_guide_manip import llm_generation_guide_manip, vlm_generation_guide_manip
 from embodiedbench.planner.planner_utils import convert_format_2claude, convert_format_2gemini, ActionPlan_1, ActionPlan, ActionPlan_lang, \
                                              ActionPlan_1_manip, ActionPlan_manip, ActionPlan_lang_manip, fix_json
 
 temperature = 0
-max_completion_tokens = 4096
-remote_url = os.environ.get('remote_url')
+max_completion_tokens = int(os.environ.get("EMBODIEDBENCH_MAX_COMPLETION_TOKENS", "512"))
+openai_timeout = float(os.environ.get("OPENAI_TIMEOUT", "120"))
+openai_max_retries = int(os.environ.get("OPENAI_MAX_RETRIES", "0"))
+response_format_mode = os.environ.get("EMBODIEDBENCH_RESPONSE_FORMAT", "json_schema").lower()
+remote_url = (
+    os.environ.get('remote_url')
+    or os.environ.get('OPENAI_BASE_URL')
+    or os.environ.get('VLLM_BASE_URL')
+    or "http://127.0.0.1:8000/v1"
+)
+remote_api_key = os.environ.get("OPENAI_API_KEY", "EMPTY")
+
+def make_local_openai_client():
+    kwargs = {
+        "api_key": remote_api_key,
+        "base_url": remote_url,
+        "timeout": openai_timeout,
+        "max_retries": openai_max_retries,
+    }
+    if os.environ.get("EMBODIEDBENCH_TRUST_PROXY_ENV", "0").lower() not in ("1", "true", "yes", "on"):
+        kwargs["http_client"] = httpx.Client(trust_env=False, timeout=openai_timeout)
+    return OpenAI(**kwargs)
 
 class RemoteModel:
     def __init__(
@@ -32,10 +49,12 @@ class RemoteModel:
         self.task_type = task_type
 
         if self.model_type == 'local':
+            from lmdeploy import pipeline, GenerationConfig, PytorchEngineConfig
             backend_config = PytorchEngineConfig(session_len=12000, dtype='float16', tp=tp)
             self.model = pipeline(self.model_name, backend_config=backend_config)
         else:
             if "claude" in self.model_name:
+                import anthropic
                 self.model = anthropic.Anthropic(
                     api_key=os.environ.get("ANTHROPIC_API_KEY"),
                 )
@@ -52,23 +71,23 @@ class RemoteModel:
                     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
                 )
             elif "Qwen3-VL" in self.model_name:
-                self.model = OpenAI(base_url = remote_url)
+                self.model = make_local_openai_client()
             elif "Qwen2-VL" in self.model_name:
-                self.model = OpenAI(base_url = remote_url)
+                self.model = make_local_openai_client()
             elif "Qwen2.5-VL" in self.model_name:
-                self.model = OpenAI(base_url = remote_url)
+                self.model = make_local_openai_client()
             elif "Llama-3.2-11B-Vision-Instruct" in self.model_name:
-                self.model = OpenAI(base_url = remote_url)
+                self.model = make_local_openai_client()
             elif "OpenGVLab/InternVL" in self.model_name:
-                self.model = OpenAI(base_url = remote_url)
+                self.model = make_local_openai_client()
             elif "meta-llama/Llama-3.2-90B-Vision-Instruct" in self.model_name:
-                self.model = OpenAI(base_url = remote_url)
+                self.model = make_local_openai_client()
             elif "90b-vision-instruct" in self.model_name: # you can use fireworks to inference
                 self.model = OpenAI(base_url='https://api.fireworks.ai/inference/v1',
                                     api_key=os.environ.get("firework_API_KEY"))
             else:
                 try:
-                    self.model = OpenAI(base_url = remote_url)
+                    self.model = make_local_openai_client()
                 except:
                     raise ValueError(f"Unsupported model name: {model_name}")
 
@@ -119,6 +138,13 @@ class RemoteModel:
         if self.model_name.startswith("gpt-5"):
             return {}
         return dict(temperature=temperature)
+
+    def _response_format_kwargs(self, response_format):
+        if response_format_mode in ("", "none", "off", "disabled"):
+            return {}
+        if response_format_mode == "json_object":
+            return {"response_format": {"type": "json_object"}}
+        return {"response_format": response_format}
 
     def _call_local(self, message_history: list):
         if self.task_type == 'manip':
@@ -230,7 +256,7 @@ class RemoteModel:
         response = self.model.chat.completions.create(
             model=self.model_name,
             messages=message_history,
-            response_format=response_format,
+            **self._response_format_kwargs(response_format),
             temperature=temperature,
             max_tokens=max_completion_tokens
         )
