@@ -16,6 +16,16 @@ The fields in above JSON follows the purpose below:
 !!! When generating content for JSON strings, avoid using any contractions or abbreviated forms (like 's, 're, 've, 'll, 'd, n't) that use apostrophes. Instead, write out full forms (is, are, have, will, would, not) to prevent parsing errors in JSON. Please do not output any other thing more than the above-mentioned JSON, do not include ```json and ```!!!
 '''
 
+template_lang_memory = '''\
+The output json format should be {'lesson_learned_from_memory':str, 'reasoning_and_reflection':str, 'language_plan':str, 'executable_plan':List[{'action_id':int, 'action_name':str}...]}
+The fields in above JSON follows the purpose below:
+1. lesson_learned_from_memory is for summarizing what the retrieved memories suggest for the current decision. If the memories are not useful, say so briefly,
+2. reasoning_and_reflection is for summarizing the history of interactions and any available environmental feedback. Additionally, provide reasoning as to why the last action or plan failed and did not finish the task,
+3. language_plan is for describing a list of actions to achieve the user instruction. Each action is started by the step number and the action name,
+4. executable_plan is a list of actions needed to achieve the user instruction, with each action having an action ID and a name.
+!!! When generating content for JSON strings, avoid using any contractions or abbreviated forms (like 's, 're, 've, 'll, 'd, n't) that use apostrophes. Instead, write out full forms (is, are, have, will, would, not) to prevent parsing errors in JSON. Please do not output any other thing more than the above-mentioned JSON, do not include ```json and ```!!!
+'''
+
 template = '''
 The output json format should be {'visual_state_description':str, 'reasoning_and_reflection':str, 'language_plan':str, 'executable_plan':List[{'action_id':int, 'action_name':str}...]}
 The fields in above JSON follows the purpose below:
@@ -24,6 +34,18 @@ The fields in above JSON follows the purpose below:
 3. language_plan is for describing a list of actions to achieve the user instruction. Each action is started by the step number and the action name, 
 4. executable_plan is a list of actions needed to achieve the user instruction, with each action having an action ID and a name.
 5. keep your plan efficient and concise.
+!!! When generating content for JSON strings, avoid using any contractions or abbreviated forms (like 's, 're, 've, 'll, 'd, n't) that use apostrophes. Instead, write out full forms (is, are, have, will, would, not) to prevent parsing errors in JSON. Please do not output any other thing more than the above-mentioned JSON, do not include ```json and ```!!!.
+'''
+
+template_memory = '''
+The output json format should be {'visual_state_description':str, 'lesson_learned_from_memory':str, 'reasoning_and_reflection':str, 'language_plan':str, 'executable_plan':List[{'action_id':int, 'action_name':str}...]}
+The fields in above JSON follows the purpose below:
+1. visual_state_description is for description of current state from the visual image,
+2. lesson_learned_from_memory is for summarizing what the retrieved memories suggest for the current decision. If the memories are not useful, say so briefly,
+3. reasoning_and_reflection is for summarizing the history of interactions and any available environmental feedback. Additionally, provide reasoning as to why the last action or plan failed and did not finish the task,
+4. language_plan is for describing a list of actions to achieve the user instruction. Each action is started by the step number and the action name,
+5. executable_plan is a list of actions needed to achieve the user instruction, with each action having an action ID and a name.
+6. keep your plan efficient and concise.
 !!! When generating content for JSON strings, avoid using any contractions or abbreviated forms (like 's, 're, 've, 'll, 'd, n't) that use apostrophes. Instead, write out full forms (is, are, have, will, would, not) to prevent parsing errors in JSON. Please do not output any other thing more than the above-mentioned JSON, do not include ```json and ```!!!.
 '''
 
@@ -70,7 +92,7 @@ def fix_json(json_str):
     # 2. (?P<value>.*?) lazily captures everything in a group named 'value'.
     # 3. (?=",\s*"language_plan") is a positive lookahead that stops matching before the closing quote
     #    that comes before the "language_plan" key.
-    pattern = r'("reasoning_and_reflection"\s*:\s*")(?P<value>.*?)(?=",\s*"language_plan")'
+    pattern = r'("reasoning_and_reflection"\s*:\s*")(?P<value>.*?)(?=",\s*"(?:lesson_learned_from_memory|language_plan)")'
     
     def replacer(match):
         prefix = match.group(1)            # Contains the key and the opening quote.
@@ -94,6 +116,23 @@ class ExecutableAction_1(typing.TypedDict):
 class ActionPlan_1(BaseModel):
     visual_state_description: str = Field(
         description="Description of current state from the visual image"
+    )
+    reasoning_and_reflection: str = Field(
+        description="summarize the history of interactions and any available environmental feedback. Additionally, provide reasoning as to why the last action or plan failed and did not finish the task"
+    )
+    language_plan: str = Field(
+        description="The list of actions to achieve the user instruction. Each action is started by the step number and the action name"
+    )
+    executable_plan: list[ExecutableAction_1] = Field(
+        description="A list of actions needed to achieve the user instruction, with each action having an action ID and a name."
+    )
+
+class ActionPlan_1_memory(BaseModel):
+    visual_state_description: str = Field(
+        description="Description of current state from the visual image"
+    )
+    lesson_learned_from_memory: str = Field(
+        description="What the retrieved memories suggest for the current decision. If the memories are not useful, say so briefly."
     )
     reasoning_and_reflection: str = Field(
         description="summarize the history of interactions and any available environmental feedback. Additionally, provide reasoning as to why the last action or plan failed and did not finish the task"
@@ -190,6 +229,13 @@ class ActionPlan(BaseModel):
     language_plan: str
     executable_plan: list[ExecutableAction]
 
+class ActionPlanMemory(BaseModel):
+    visual_state_description: str
+    lesson_learned_from_memory: str
+    reasoning_and_reflection: str
+    language_plan: str
+    executable_plan: list[ExecutableAction]
+
 class ActionPlan_manip(BaseModel):
     visual_state_description: str
     reasoning_and_reflection: str
@@ -200,6 +246,12 @@ class ExecutableAction_lang(typing.TypedDict):
     action_id: int
     action_name: str
 class ActionPlan_lang(BaseModel):
+    reasoning_and_reflection: str
+    language_plan: str
+    executable_plan: list[ExecutableAction_lang]
+
+class ActionPlanLangMemory(BaseModel):
+    lesson_learned_from_memory: str
     reasoning_and_reflection: str
     language_plan: str
     executable_plan: list[ExecutableAction_lang]

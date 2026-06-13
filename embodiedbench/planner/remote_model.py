@@ -5,9 +5,15 @@ import base64
 import httpx
 from openai import OpenAI
 import typing_extensions as typing
-from embodiedbench.planner.planner_config.generation_guide import llm_generation_guide, vlm_generation_guide
+from embodiedbench.planner.planner_config.generation_guide import (
+    llm_generation_guide,
+    llm_generation_guide_memory,
+    vlm_generation_guide,
+    vlm_generation_guide_memory,
+)
 from embodiedbench.planner.planner_config.generation_guide_manip import llm_generation_guide_manip, vlm_generation_guide_manip
 from embodiedbench.planner.planner_utils import convert_format_2claude, convert_format_2gemini, ActionPlan_1, ActionPlan, ActionPlan_lang, \
+                                             ActionPlan_1_memory, ActionPlanMemory, ActionPlanLangMemory, \
                                              ActionPlan_1_manip, ActionPlan_manip, ActionPlan_lang_manip, fix_json
 
 temperature = 0
@@ -129,6 +135,69 @@ class RemoteModel:
             else:
                 raise ValueError(f"Unsupported model name: {self.model_name}")
 
+    def respond_json(
+        self,
+        message_history: list,
+        json_schema=None,
+        schema_name="embodied_json",
+    ):
+        """Call the model for a non-planner JSON response."""
+        if json_schema is None:
+            response_format = {"type": "json_object"}
+        else:
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name,
+                    "schema": json_schema,
+                },
+            }
+
+        if self.model_type == "local":
+            from lmdeploy import GenerationConfig
+
+            response = self.model(
+                message_history,
+                gen_config=GenerationConfig(
+                    temperature=temperature,
+                    response_format=response_format,
+                    max_new_tokens=max_completion_tokens,
+                ),
+            )
+            return fix_json(response.text)
+
+        if "claude" in self.model_name:
+            return self._call_claude(message_history)
+
+        messages = self._json_message_history(message_history)
+        model_name = self.model_name
+        if "90b-vision-instruct" in self.model_name:
+            model_name = "accounts/fireworks/models/llama-v3p2-90b-vision-instruct"
+
+        response = self.model.chat.completions.create(
+            model=model_name,
+            messages=messages,
+            **self._response_format_kwargs(response_format),
+            **self._temperature_kwargs(),
+            **self._completion_token_kwargs(),
+        )
+        return fix_json(response.choices[0].message.content)
+
+    def _json_message_history(self, message_history: list):
+        if self.language_only:
+            return message_history
+        needs_gemini_image_format = (
+            "gemini" in self.model_name
+            or "Qwen3-VL" in self.model_name
+            or "Qwen2-VL" in self.model_name
+            or "Qwen2.5-VL" in self.model_name
+            or "Llama-3.2-11B-Vision-Instruct" in self.model_name
+            or "meta-llama/Llama-3.2-90B-Vision-Instruct" in self.model_name
+        )
+        if needs_gemini_image_format:
+            return convert_format_2gemini(message_history)
+        return message_history
+
     def _completion_token_kwargs(self):
         if self.model_name.startswith("gpt-5"):
             return dict(max_completion_tokens=max_completion_tokens)
@@ -146,23 +215,39 @@ class RemoteModel:
             return {"response_format": {"type": "json_object"}}
         return {"response_format": response_format}
 
-    def _call_local(self, message_history: list):
+    def _has_retrieved_memory(self, message_history: list) -> bool:
+        markers = (
+            "Retrieved memories for reference:",
+            "Retrieved past experiences from visually similar observations:",
+            "Relevant past experiences:",
+            "lesson_learned_from_memory",
+        )
+        for message in message_history:
+            for item in message.get("content", []):
+                if item.get("type") == "text":
+                    text = item.get("text", "")
+                    if any(marker in text for marker in markers):
+                        return True
+        return False
+
+    def _planning_schema(self, message_history: list):
         if self.task_type == 'manip':
-            response_format = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "embodied_planning",
-                    "schema": llm_generation_guide_manip if self.language_only else vlm_generation_guide_manip
-                }
-            }
-        else:
-            response_format = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "embodied_planning",
-                    "schema": llm_generation_guide if self.language_only else vlm_generation_guide
-                }
-            }
+            return llm_generation_guide_manip if self.language_only else vlm_generation_guide_manip
+        if self._has_retrieved_memory(message_history):
+            return llm_generation_guide_memory if self.language_only else vlm_generation_guide_memory
+        return llm_generation_guide if self.language_only else vlm_generation_guide
+
+    def _planning_response_format(self, message_history: list):
+        return dict(
+            type='json_schema',
+            json_schema=dict(
+                name='embodied_planning',
+                schema=self._planning_schema(message_history),
+            ),
+        )
+
+    def _call_local(self, message_history: list):
+        response_format = self._planning_response_format(message_history)
         response = self.model(
             message_history,
             gen_config=GenerationConfig(
@@ -206,7 +291,11 @@ class RemoteModel:
             response = self.model.beta.chat.completions.parse(
                 model=self.model_name, 
                 messages=message_history,
-                response_format= ActionPlan_lang if self.language_only else ActionPlan,
+                response_format=(
+                    (ActionPlanLangMemory if self.language_only else ActionPlanMemory)
+                    if self._has_retrieved_memory(message_history)
+                    else (ActionPlan_lang if self.language_only else ActionPlan)
+                ),
                 temperature=temperature,
                 max_tokens=max_completion_tokens
             )
@@ -216,16 +305,7 @@ class RemoteModel:
 
     def _call_gpt(self, message_history: list):
 
-        if not self.language_only:
-            if self.task_type == 'manip':
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=vlm_generation_guide_manip))
-            else:
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=vlm_generation_guide))
-        else:
-            if self.task_type == 'manip':
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=llm_generation_guide_manip))
-            else:
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=llm_generation_guide))
+        response_format = self._planning_response_format(message_history)
 
         response = self.model.chat.completions.create(
             model=self.model_name,
@@ -242,16 +322,7 @@ class RemoteModel:
         if not self.language_only:
             message_history = convert_format_2gemini(message_history)
 
-        if not self.language_only:
-            if self.task_type == 'manip':
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=vlm_generation_guide_manip))
-            else:
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=vlm_generation_guide))
-        else:
-            if self.task_type == 'manip':
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=llm_generation_guide_manip))
-            else:
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=llm_generation_guide))
+        response_format = self._planning_response_format(message_history)
 
         response = self.model.chat.completions.create(
             model=self.model_name,
@@ -278,7 +349,14 @@ class RemoteModel:
             response = self.model.chat.completions.create(
                 model="accounts/fireworks/models/llama-v3p2-90b-vision-instruct",
                 messages=message_history,
-                response_format={"type": "json_object", "schema": ActionPlan_1.model_json_schema()},
+                response_format={
+                    "type": "json_object",
+                    "schema": (
+                        ActionPlan_1_memory
+                        if self._has_retrieved_memory(message_history)
+                        else ActionPlan_1
+                    ).model_json_schema(),
+                },
                 temperature = temperature
             )
             out = response.choices[0].message.content
@@ -289,16 +367,7 @@ class RemoteModel:
         if not self.language_only:
             message_history = convert_format_2gemini(message_history)
 
-        if not self.language_only:
-            if self.task_type == 'manip':
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=vlm_generation_guide_manip))
-            else:
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=vlm_generation_guide))
-        else:
-            if self.task_type == 'manip':
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=llm_generation_guide_manip))
-            else:
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=llm_generation_guide))
+        response_format = self._planning_response_format(message_history)
 
         response = self.model.chat.completions.create(
             model=self.model_name,
@@ -315,16 +384,7 @@ class RemoteModel:
         if not self.language_only:
             message_history = convert_format_2gemini(message_history)
 
-        if not self.language_only:
-            if self.task_type == 'manip':
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=vlm_generation_guide_manip))
-            else:
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=vlm_generation_guide))
-        else:
-            if self.task_type == 'manip':
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=llm_generation_guide_manip))
-            else:
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=llm_generation_guide))
+        response_format = self._planning_response_format(message_history)
         
         response = self.model.chat.completions.create(
             model=self.model_name,
@@ -345,16 +405,7 @@ class RemoteModel:
         #     message_history = convert_format_2gemini(message_history)
 
         # no use, lmdeploy use support json schema only if it is pytorch-backended
-        if not self.language_only:
-            if self.task_type == 'manip':
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=vlm_generation_guide_manip))
-            else:
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=vlm_generation_guide))
-        else:
-            if self.task_type == 'manip':
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=llm_generation_guide_manip))
-            else:
-                response_format=dict(type='json_schema',  json_schema=dict(name='embodied_planning',schema=llm_generation_guide))
+        response_format = self._planning_response_format(message_history)
 
         response = self.model.chat.completions.create(
             model=self.model_name,

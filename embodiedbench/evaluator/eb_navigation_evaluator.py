@@ -4,6 +4,7 @@ import numpy as np
 from tqdm import tqdm
 import json
 from embodiedbench.envs.eb_navigation.EBNavEnv import EBNavigationEnv, ValidEvalSets
+from embodiedbench.memory.simple_sas_memory import SimpleSASMemory
 from embodiedbench.planner.nav_planner import EBNavigationPlanner
 from embodiedbench.evaluator.summarize_result import average_json_values
 import sys
@@ -28,6 +29,56 @@ class EB_NavigationEvaluator():
 
         self.env = None
         self.planner = None
+
+    def _sas_memory_config(self):
+        sas_cfg = self.config.get("sas_memory", {}) or {}
+        if hasattr(sas_cfg, "items"):
+            return {key: sas_cfg[key] for key in sas_cfg if sas_cfg[key] is not None}
+        return {key: value for key, value in dict(sas_cfg).items() if value is not None}
+
+    def _sas_memory_enabled(self):
+        return bool(self._sas_memory_config().get("enabled", False))
+
+    def _episode_idx(self):
+        if not len(self.env.selected_indexes):
+            return self.env._current_episode_num
+        return self.env.selected_indexes[self.env._current_episode_num - 1] + 1
+
+    def _create_sas_memory(self):
+        if not self._sas_memory_enabled():
+            return None
+
+        sas_cfg = self._sas_memory_config()
+        memory_dir = sas_cfg.get("memory_dir", "memory")
+        if not os.path.isabs(memory_dir):
+            memory_dir = os.path.join(self.env.log_path, memory_dir)
+        return SimpleSASMemory(
+            memory_dir=memory_dir,
+            config=sas_cfg,
+            state_model=getattr(self.planner, "model", None),
+        )
+
+    def _set_planner_memory_prompt(self, sas_memory):
+        if sas_memory is None:
+            return
+        try:
+            self.planner.set_memory_prompt(sas_memory.build_retrieved_memory_prompt())
+        except Exception as e:
+            logger.warning(f"Failed to retrieve SAS memory: {e}")
+            self.planner.set_memory_prompt("")
+
+    def _observe_sas_transition(self, sas_memory, info, img_path):
+        if sas_memory is None:
+            return
+        try:
+            sas_memory.observe_transition(
+                action_id=info["action_id"],
+                action_name=info.get("action_description", ""),
+                new_image_path=img_path,
+                info=info,
+            )
+        except Exception as e:
+            raise RuntimeError("SAS memory is enabled but failed to update.") from e
 
     def save_episode_metric(self, episode_info):
         episode_idx = self.env._current_episode_num if not len(self.env.selected_indexes) else self.env.selected_indexes[self.env._current_episode_num - 1] + 1
@@ -70,6 +121,7 @@ class EB_NavigationEvaluator():
 
     def evaluate(self):
         progress_bar = tqdm(total=self.env.number_of_episodes, desc="Episodes")
+        sas_memory = self._create_sas_memory()
         while self.env._current_episode_num < self.env.number_of_episodes:
             logger.info(f"Evaluating episode {self.env._current_episode_num} ...")
             episode_info = {'reward': []}
@@ -78,11 +130,24 @@ class EB_NavigationEvaluator():
             user_instruction = self.env.episode_language_instruction
             print(f"Instruction: {user_instruction}")
             self.planner.reset()
+            if sas_memory is not None:
+                try:
+                    sas_memory.start_episode(
+                        instruction=user_instruction,
+                        image_path=img_path,
+                        episode_id=self._episode_idx(),
+                    )
+                except Exception as e:
+                    raise RuntimeError(
+                        "SAS memory is enabled but failed to start. "
+                        "Check the CLIP model, image path, and VLM state model."
+                    ) from e
             done = False
             step_failures = 0
             max_step_retries = int(os.environ.get("EMBODIEDBENCH_MAX_STEP_RETRIES", "2"))
             while not done:
                 try:
+                    self._set_planner_memory_prompt(sas_memory)
                     action, reasoning = self.planner.act(img_path, user_instruction)
                     step_failures = 0
                     print(f"Planner Output Action: {action}")
@@ -99,6 +164,7 @@ class EB_NavigationEvaluator():
                             self.planner.update_info(info)
                             img_path = self.env.save_image(obs)
                             episode_info['reward'].append(reward)
+                            self._observe_sas_transition(sas_memory, info, img_path)
 
                             if done==True:
                                 break
@@ -115,6 +181,7 @@ class EB_NavigationEvaluator():
                         self.planner.update_info(info)
                         img_path = self.env.save_image(obs)
                         episode_info['reward'].append(reward)
+                        self._observe_sas_transition(sas_memory, info, img_path)
 
                 except Exception as e:
                     step_failures += 1
@@ -145,6 +212,16 @@ class EB_NavigationEvaluator():
             # episode_info["num_invalid_actions"] = info["num_invalid_actions"]
             # episode_info["num_invalid_action_ratio"] = info["num_invalid_actions"] / info["env_step"]
             episode_info["episode_elapsed_seconds"] = info["episode_elapsed_seconds"]
+            store_episode_result_memory = getattr(
+                getattr(self.planner, "model", None),
+                "store_episode_result_memory",
+                None,
+            )
+            if callable(store_episode_result_memory):
+                try:
+                    store_episode_result_memory(episode_info)
+                except Exception as e:
+                    logger.warning(f"Failed to store episode result memory: {e}")
             self.save_episode_metric(episode_info)
             progress_bar.update()
 
@@ -184,5 +261,3 @@ if __name__ == '__main__':
     }
     evaluator = EB_NavigationEvaluator(config)
     evaluator.evaluate_main()
-
-

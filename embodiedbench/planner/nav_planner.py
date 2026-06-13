@@ -14,11 +14,18 @@ from embodiedbench.planner.planner_utils import local_image_to_data_url, truncat
 from embodiedbench.planner.remote_model import RemoteModel
 from embodiedbench.planner.custom_model import CustomModel
 from embodiedbench.evaluator.config.visual_icl_examples.eb_navigation.ebnav_visual_icl import create_example_json_list
-from embodiedbench.planner.planner_utils import template, template_lang
+from embodiedbench.planner.planner_utils import (
+    template,
+    template_lang,
+    template_memory,
+    template_lang_memory,
+)
 from embodiedbench.main import logger
 
 template = template
 template_lang = template_lang
+template_memory = template_memory
+template_lang_memory = template_lang_memory
 
 MESSAGE_WINDOW_LEN = 5
 
@@ -34,6 +41,7 @@ class EBNavigationPlanner():
         self.set_actions(actions)
         self.planner_steps = 0
         self.output_json_error = 0
+        self.memory_prompt = ""
 
         self.kwargs = kwargs
         self.action_key = kwargs.pop('action_key', 'action_id')
@@ -54,23 +62,6 @@ class EBNavigationPlanner():
                 self.icl_text_only = False
 
 
-        self.first_prompt = f'''To achieve the task, 1. Reason about the current visual state and your final goal, and 2. Reflect on the effect of previous actions. 3. Summarize how you learn from the Strategy and Examples provided \
-\nAim for about 1-2 actions in this step. !!!Notice: you cannot assess the situation until the whole plan in this planning step is finished executed, so plan accordingly.\
-\nAt last, output the action id(s) (0 ~ {len(self.actions)-1}) from the available actions to execute. 
-
-The input given to you is {'an first person view observation' if not self.multistep else 'latest 3 steps of the first person view observations'} {'and a overhead view of the house where the silver circle represents where you locates (Notice:The part hanging on the outside is your arm, and it is on your right side)' if self.multiview else ''}. Plan accordingly based on the visual observation.
-
-You are supposed to output in JSON.{template_lang if self.language_only else template}'''
-
-        self.following_prompt = f'''To achieve the task, 1. Reason about the current visual state and your final goal, and 2. Reflect on the effect of previous actions. 3. Summarize how you learn from the Strategy and Examples provided \
-\nAim for about 5-6 actions in this step to be closer to the target object. !!!Notice: you cannot assess the situation until the whole plan in this planning step is finished executed, so plan accordingly.\
-\nAt last, output the action id(s) (0 ~ {len(self.actions)-1}) from the available actions to execute. 
-
-The input given to you is {'an first person view observation' if not self.multistep else 'latest 3 steps of the first person view observations'} {'and a overhead view of the house where the silver circle represents where you locates (Notice:The part hanging on the outside is your arm, and it is on your right side)' if self.multiview else ''}. Plan accordingly based on the visual observation.
-
-You are supposed to output in JSON.{template_lang if self.language_only else template}'''
-
-        
         if model_type == 'custom':
             self.model = CustomModel(model_name, language_only)
         else:
@@ -89,6 +80,27 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
                 available_action_str += ', '
         return available_action_str
 
+    def set_memory_prompt(self, memory_prompt):
+        self.memory_prompt = memory_prompt or ""
+
+    def _memory_prompt_block(self):
+        if not self.memory_prompt:
+            return ""
+        return "\n\n" + self.memory_prompt + "\n"
+
+    def _output_template(self):
+        if self.memory_prompt:
+            return template_lang_memory if self.language_only else template_memory
+        return template_lang if self.language_only else template
+
+    def _planning_prompt_tail(self, target_action_count):
+        return f'''To achieve the task, 1. Reason about the current visual state and your final goal, and 2. Reflect on the effect of previous actions. 3. Summarize how you learn from the Strategy and Examples provided \
+\nAim for about {target_action_count} actions in this step. !!!Notice: you cannot assess the situation until the whole plan in this planning step is finished executed, so plan accordingly.\
+\nAt last, output the action id(s) (0 ~ {len(self.actions)-1}) from the available actions to execute. 
+
+The input given to you is {'an first person view observation' if not self.multistep else 'latest 3 steps of the first person view observations'} {'and a overhead view of the house where the silver circle represents where you locates (Notice:The part hanging on the outside is your arm, and it is on your right side)' if self.multiview else ''}. Plan accordingly based on the visual observation.
+
+You are supposed to output in JSON.{self._output_template()}'''
 
     def process_prompt(self, user_instruction, prev_act_feedback=[]):
 
@@ -102,7 +114,8 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
 
             prompt += f'\n\n## Now the human instruction is: {user_instruction}.'
 
-            prompt += self.first_prompt
+            prompt += self._memory_prompt_block()
+            prompt += self._planning_prompt_tail("1-2")
      
         elif self.chat_history:
 
@@ -118,7 +131,8 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             for i, action_feedback in enumerate(prev_act_feedback):
                 prompt += '\n Step {}, action id {}, {}, env feedback: {}'.format(i, action_feedback[0], self.actions[action_feedback[0]], action_feedback[1])
 
-            prompt += f"\n\n{self.following_prompt}"
+            prompt += self._memory_prompt_block()
+            prompt += f"\n\n{self._planning_prompt_tail('5-6')}"
 
         else:
             if self.n_shot >= 1:
@@ -132,7 +146,8 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             for i, action_feedback in enumerate(prev_act_feedback):
                 prompt += '\n Step {}, action id {}, {}, env feedback: {}'.format(i, action_feedback[0], self.actions[action_feedback[0]], action_feedback[1])
             
-            prompt += f"\n\n{self.following_prompt}"
+            prompt += self._memory_prompt_block()
+            prompt += f"\n\n{self._planning_prompt_tail('5-6')}"
 
         return prompt
     
@@ -222,6 +237,13 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
         self.episode_act_feedback = []
         self.planner_steps = 0
         self.output_json_error = 0
+        self.memory_prompt = ""
+        reset_episode_memory = getattr(self.model, "reset_episode_memory", None)
+        if callable(reset_episode_memory):
+            try:
+                reset_episode_memory()
+            except Exception as e:
+                logger.warning(f"Failed to reset episode memory: {e}")
 
     def _content_texts(self, messages):
         texts = []
@@ -314,6 +336,23 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             valid = False
         return action, valid
 
+    def _store_episode_memory(self, obs, user_instruction, raw_output, action, valid):
+        store_episode_memory = getattr(self.model, "store_episode_memory", None)
+        if not callable(store_episode_memory):
+            return
+        try:
+            store_episode_memory(
+                observation=obs,
+                user_instruction=user_instruction,
+                action_history=self.episode_act_feedback,
+                raw_output=raw_output,
+                parsed_action=action,
+                parsed_valid=valid,
+                planner_step=self.planner_steps,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to store episode memory: {e}")
+
         
     def act_custom(self, prompt, obs):
         assert type(obs) == str # input image path
@@ -333,6 +372,7 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             action=action,
             valid=valid,
         )
+        self._store_episode_memory(obs, "", out, action, valid)
         if valid:
             return action, out
         else:
@@ -401,6 +441,7 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             action=action,
             valid=valid,
         )
+        self._store_episode_memory(obs, user_instruction, out, action, valid)
         self.planner_steps += 1
         if valid:
             return action, out

@@ -35,6 +35,47 @@ vlm_generation_guide={
     "required": ["visual_state_description", "reasoning_and_reflection", "language_plan", "executable_plan"]
 }
 
+vlm_generation_guide_memory={
+    "type": "object",
+    'properties': {
+        "visual_state_description": {
+            "type": "string",
+            "description": "Description of current state from the visual image",
+        },
+        "lesson_learned_from_memory": {
+            "type": "string",
+            "description": "What the retrieved memories suggest for the current decision. If the memories are not useful, say so briefly.",
+        },
+        "reasoning_and_reflection": {
+            "type": "string",
+            "description": "summarize the history of interactions and any available environmental feedback. Additionally, provide reasoning as to why the last action or plan failed and did not finish the task",
+        },
+        "language_plan": {
+            "type": "string",
+            "description": "The list of actions to achieve the user instruction. Each action is started by the step number and the action name",
+        },
+        "executable_plan": {
+            "type": "array",
+            "description": "A list of actions needed to achieve the user instruction, with each action having an action ID and a name. Do not output empty list.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "action_id": {
+                        "type": "integer",
+                        "description": "The action ID to select from the available actions given by the prompt",
+                    },
+                    "action_name": {
+                        "type": "string",
+                        "description": "The name of the action",
+                    }
+                },
+                "required": ["action_id", "action_name"],
+            }
+        },
+    },
+    "required": ["visual_state_description", "lesson_learned_from_memory", "reasoning_and_reflection", "language_plan", "executable_plan"]
+}
+
 llm_generation_guide={
     "type": "object",
     'properties': {
@@ -68,3 +109,39 @@ llm_generation_guide={
     "required": ["reasoning_and_reflection", "language_plan", "executable_plan"]
 }
 
+llm_generation_guide_memory={
+    "type": "object",
+    'properties': {
+        "lesson_learned_from_memory": {
+            "type": "string",
+            "description": "What the retrieved memories suggest for the current decision. If the memories are not useful, say so briefly.",
+        },
+        "reasoning_and_reflection": {
+            "type": "string",
+            "description": "summarize the history of interactions and any available environmental feedback. Additionally, provide reasoning as to why the last action or plan failed and did not finish the task",
+        },
+        "language_plan": {
+            "type": "string",
+            "description": "The list of actions to achieve the user instruction. Each action is started by the step number and the action name",
+        },
+        "executable_plan": {
+            "type": "array",
+            "description": "A list of actions needed to achieve the user instruction, with each action having an action ID and a name. List length should not exceed 20.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "action_id": {
+                        "type": "integer",
+                        "description": "The action ID to select from the available actions given by the prompt",
+                    },
+                    "action_name": {
+                        "type": "string",
+                        "description": "The name of the action",
+                    }
+                },
+                "required": ["action_id", "action_name"]
+            }
+        },
+    },
+    "required": ["lesson_learned_from_memory", "reasoning_and_reflection", "language_plan", "executable_plan"]
+}

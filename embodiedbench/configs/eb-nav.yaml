@@ -14,3 +14,15 @@ exp_name: navigation_baseline
 visual_icl: False
 tp: 1
 truncate: True
+sas_memory:
+  enabled: false
+  clip_model: openai/clip-vit-base-patch32
+  clip_device: cpu
+  visual_delta_threshold: 0.03
+  retrieve_similarity_threshold: 0.965
+  retrieve_top_k: 3
+  memory_prompt_max_chars: 1200
+  memory_prompt_max_field_chars: 120
+  memory_dir: memory
+  debug_log: state_updates.jsonl
+  retrieval_log: retrieval.jsonl
