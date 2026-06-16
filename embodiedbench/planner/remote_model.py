@@ -14,7 +14,7 @@ from embodiedbench.planner.planner_utils import convert_format_2claude, convert_
                                              ActionPlan_1_manip, ActionPlan_manip, ActionPlan_lang_manip, fix_json
 
 temperature = 0
-max_completion_tokens = 4096
+max_completion_tokens = int(os.environ.get("EMBODIED_MAX_COMPLETION_TOKENS", "128"))
 remote_url = os.environ.get('remote_url')
 
 class RemoteModel:
