@@ -42,9 +42,13 @@ vlm_generation_guide_memory={
             "type": "string",
             "description": "Description of current state from the visual image",
         },
-        "lesson_learned_from_memory": {
+        "memory_visual_state_description": {
             "type": "string",
-            "description": "What the retrieved memories suggest for the current decision. If the memories are not useful, say so briefly.",
+            "description": "Compare the current observation image with the retrieved AFTER-action memory image, and describe the visual transition caused by the remembered action.",
+        },
+        "effect_of_the_remembered_action": {
+            "type": "string",
+            "description": "Briefly state whether the remembered navigation action clearly helped or hurt reaching the instruction target. Positive evidence: target changes from invisible to visible, becomes clearly closer, larger, more centered, or clearer. Negative evidence: target changes from visible to invisible, becomes clearly farther, smaller, less centered, more partial, or blurrier. A small visual change is not automatically redundant. If target effect is unclear, stay neutral. Do not evaluate exploration value, invent manipulation actions, or add extra analysis.",
         },
         "reasoning_and_reflection": {
             "type": "string",
@@ -73,7 +77,7 @@ vlm_generation_guide_memory={
             }
         },
     },
-    "required": ["visual_state_description", "lesson_learned_from_memory", "reasoning_and_reflection", "language_plan", "executable_plan"]
+    "required": ["visual_state_description", "memory_visual_state_description", "effect_of_the_remembered_action", "reasoning_and_reflection", "language_plan", "executable_plan"]
 }
 
 llm_generation_guide={

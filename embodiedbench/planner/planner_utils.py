@@ -38,14 +38,15 @@ The fields in above JSON follows the purpose below:
 '''
 
 template_memory = '''
-The output json format should be {'visual_state_description':str, 'lesson_learned_from_memory':str, 'reasoning_and_reflection':str, 'language_plan':str, 'executable_plan':List[{'action_id':int, 'action_name':str}...]}
+The output json format should be {'visual_state_description':str, 'memory_visual_state_description':str, 'effect_of_the_remembered_action':str, 'reasoning_and_reflection':str, 'language_plan':str, 'executable_plan':List[{'action_id':int, 'action_name':str}...]}
 The fields in above JSON follows the purpose below:
 1. visual_state_description is for description of current state from the visual image,
-2. lesson_learned_from_memory is for summarizing what the retrieved memories suggest for the current decision. If the memories are not useful, say so briefly,
-3. reasoning_and_reflection is for summarizing the history of interactions and any available environmental feedback. Additionally, provide reasoning as to why the last action or plan failed and did not finish the task,
-4. language_plan is for describing a list of actions to achieve the user instruction. Each action is started by the step number and the action name,
-5. executable_plan is a list of actions needed to achieve the user instruction, with each action having an action ID and a name.
-6. keep your plan efficient and concise.
+2. memory_visual_state_description is for comparing the current observation image with the retrieved AFTER-action memory image, and describing the visual transition caused by the remembered action,
+3. effect_of_the_remembered_action is for briefly stating whether the remembered navigation action clearly helped or hurt reaching the instruction target. Positive evidence: target changes from invisible to visible, becomes clearly closer, larger, more centered, or clearer. Negative evidence: target changes from visible to invisible, becomes clearly farther, smaller, less centered, more partial, or blurrier. A small visual change is not automatically redundant. If target effect is unclear, stay neutral. Do not evaluate exploration value, invent manipulation actions, or add extra analysis,
+4. reasoning_and_reflection is for summarizing the history of interactions and any available environmental feedback. Additionally, provide reasoning as to why the last action or plan failed and did not finish the task,
+5. language_plan is for describing a list of actions to achieve the user instruction. Each action is started by the step number and the action name,
+6. executable_plan is a list of actions needed to achieve the user instruction, with each action having an action ID and a name.
+7. keep your plan efficient and concise.
 !!! When generating content for JSON strings, avoid using any contractions or abbreviated forms (like 's, 're, 've, 'll, 'd, n't) that use apostrophes. Instead, write out full forms (is, are, have, will, would, not) to prevent parsing errors in JSON. Please do not output any other thing more than the above-mentioned JSON, do not include ```json and ```!!!.
 '''
 
@@ -92,7 +93,7 @@ def fix_json(json_str):
     # 2. (?P<value>.*?) lazily captures everything in a group named 'value'.
     # 3. (?=",\s*"language_plan") is a positive lookahead that stops matching before the closing quote
     #    that comes before the "language_plan" key.
-    pattern = r'("reasoning_and_reflection"\s*:\s*")(?P<value>.*?)(?=",\s*"(?:lesson_learned_from_memory|language_plan)")'
+    pattern = r'("reasoning_and_reflection"\s*:\s*")(?P<value>.*?)(?=",\s*"(?:memory_visual_state_description|effect_of_the_remembered_action|lesson_learned_from_memory|language_plan)")'
     
     def replacer(match):
         prefix = match.group(1)            # Contains the key and the opening quote.
@@ -131,8 +132,11 @@ class ActionPlan_1_memory(BaseModel):
     visual_state_description: str = Field(
         description="Description of current state from the visual image"
     )
-    lesson_learned_from_memory: str = Field(
-        description="What the retrieved memories suggest for the current decision. If the memories are not useful, say so briefly."
+    memory_visual_state_description: str = Field(
+        description="Compare the current observation image with the retrieved AFTER-action memory image, and describe the visual transition caused by the remembered action."
+    )
+    effect_of_the_remembered_action: str = Field(
+        description="Briefly state whether the remembered navigation action clearly helped or hurt reaching the instruction target. Positive evidence: target changes from invisible to visible, becomes clearly closer, larger, more centered, or clearer. Negative evidence: target changes from visible to invisible, becomes clearly farther, smaller, less centered, more partial, or blurrier. A small visual change is not automatically redundant. If target effect is unclear, stay neutral. Do not evaluate exploration value, invent manipulation actions, or add extra analysis."
     )
     reasoning_and_reflection: str = Field(
         description="summarize the history of interactions and any available environmental feedback. Additionally, provide reasoning as to why the last action or plan failed and did not finish the task"
@@ -231,7 +235,8 @@ class ActionPlan(BaseModel):
 
 class ActionPlanMemory(BaseModel):
     visual_state_description: str
-    lesson_learned_from_memory: str
+    memory_visual_state_description: str
+    effect_of_the_remembered_action: str
     reasoning_and_reflection: str
     language_plan: str
     executable_plan: list[ExecutableAction]

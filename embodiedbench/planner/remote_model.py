@@ -217,9 +217,12 @@ class RemoteModel:
 
     def _has_retrieved_memory(self, message_history: list) -> bool:
         markers = (
+            "Retrieved visual memory for reference:",
             "Retrieved memories for reference:",
             "Retrieved past experiences from visually similar observations:",
             "Relevant past experiences:",
+            "memory_visual_state_description",
+            "effect_of_the_remembered_action",
             "lesson_learned_from_memory",
         )
         for message in message_history:

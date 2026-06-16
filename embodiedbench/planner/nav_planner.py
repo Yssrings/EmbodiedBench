@@ -42,6 +42,7 @@ class EBNavigationPlanner():
         self.planner_steps = 0
         self.output_json_error = 0
         self.memory_prompt = ""
+        self.memory_image_path = None
 
         self.kwargs = kwargs
         self.action_key = kwargs.pop('action_key', 'action_id')
@@ -80,8 +81,12 @@ class EBNavigationPlanner():
                 available_action_str += ', '
         return available_action_str
 
-    def set_memory_prompt(self, memory_prompt):
+    def set_memory_context(self, memory_prompt, memory_image_path=None):
         self.memory_prompt = memory_prompt or ""
+        self.memory_image_path = memory_image_path if self.memory_prompt else None
+
+    def set_memory_prompt(self, memory_prompt):
+        self.set_memory_context(memory_prompt, None)
 
     def _memory_prompt_block(self):
         if not self.memory_prompt:
@@ -214,16 +219,51 @@ You are supposed to output in JSON.{self._output_template()}'''
             }
         else:
             data_url = local_image_to_data_url(image_path=image)
-            current_message = {
-                "role": "user",
-                "content": [
+            if self.memory_image_path:
+                content = [
+                    {"type": "text", "text": "Current observation image:"},
                     {
                         "type": "image_url",
                         "image_url": {
                             "url": data_url,
                         }
-                    }, 
-                    {"type": "text", "text": prompt}],
+                    },
+                ]
+                memory_data_url = local_image_to_data_url(
+                    image_path=self.memory_image_path
+                )
+                content.extend([
+                    {
+                        "type": "text",
+                        "text": (
+                            "Retrieved AFTER-action memory image: This is what "
+                            "the view became after taking the remembered action "
+                            "from a visually similar BEFORE state. Do not "
+                            "describe it alone; compare it with the current "
+                            "observation to infer the action effect:"
+                        ),
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": memory_data_url,
+                        }
+                    },
+                ])
+                content.append({"type": "text", "text": prompt})
+            else:
+                content = [
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": data_url,
+                        }
+                    },
+                    {"type": "text", "text": prompt},
+                ]
+            current_message = {
+                "role": "user",
+                "content": content,
             }
 
         messages = messages + [current_message]
@@ -238,6 +278,7 @@ You are supposed to output in JSON.{self._output_template()}'''
         self.planner_steps = 0
         self.output_json_error = 0
         self.memory_prompt = ""
+        self.memory_image_path = None
         reset_episode_memory = getattr(self.model, "reset_episode_memory", None)
         if callable(reset_episode_memory):
             try:

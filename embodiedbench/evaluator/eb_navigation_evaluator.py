@@ -55,17 +55,20 @@ class EB_NavigationEvaluator():
         return SimpleSASMemory(
             memory_dir=memory_dir,
             config=sas_cfg,
-            state_model=getattr(self.planner, "model", None),
         )
 
-    def _set_planner_memory_prompt(self, sas_memory):
+    def _set_planner_memory_context(self, sas_memory):
         if sas_memory is None:
             return
         try:
-            self.planner.set_memory_prompt(sas_memory.build_retrieved_memory_prompt())
+            memory_context = sas_memory.build_retrieved_memory_context()
+            self.planner.set_memory_context(
+                memory_context.get("prompt", ""),
+                memory_context.get("memory_image_path"),
+            )
         except Exception as e:
             logger.warning(f"Failed to retrieve SAS memory: {e}")
-            self.planner.set_memory_prompt("")
+            self.planner.set_memory_context("", None)
 
     def _observe_sas_transition(self, sas_memory, info, img_path):
         if sas_memory is None:
@@ -140,14 +143,14 @@ class EB_NavigationEvaluator():
                 except Exception as e:
                     raise RuntimeError(
                         "SAS memory is enabled but failed to start. "
-                        "Check the CLIP model, image path, and VLM state model."
+                        "Check the CLIP model and image path."
                     ) from e
             done = False
             step_failures = 0
             max_step_retries = int(os.environ.get("EMBODIEDBENCH_MAX_STEP_RETRIES", "2"))
             while not done:
                 try:
-                    self._set_planner_memory_prompt(sas_memory)
+                    self._set_planner_memory_context(sas_memory)
                     action, reasoning = self.planner.act(img_path, user_instruction)
                     step_failures = 0
                     print(f"Planner Output Action: {action}")
