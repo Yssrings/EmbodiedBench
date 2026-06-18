@@ -12,6 +12,13 @@ from embodiedbench.planner.manip_planner import ManipPlanner
 from embodiedbench.evaluator.config.eb_manipulation_example import vlm_examples_baseline, llm_examples, vlm_examples_ablation
 from embodiedbench.main import logger
 
+try:
+    from memory.gate.controller import MemoryController
+except ImportError:
+    if os.environ.get("EMBODIED_MEMORY_ENABLED") == "1":
+        raise
+    MemoryController = None
+
 class EB_ManipulationEvaluator():
     def __init__(self, config):
         self.model_name = config['model_name']
@@ -19,6 +26,7 @@ class EB_ManipulationEvaluator():
         self.config = config
         self.env = None
         self.planner = None
+        self.memory = None
 
     def load_demonstration(self):
         all_examples = {}
@@ -59,6 +67,25 @@ class EB_ManipulationEvaluator():
         with open(os.path.join(res_path, filename), 'w', encoding='utf-8') as f:
             for s in reasoning_list:
                 f.write(s + "\n")
+
+    def _memory_before_step(self, img_path_list, user_instruction, action_single, plan_actions, avg_obj_coord):
+        if self.memory is None:
+            return None
+        return self.memory.before_step(
+            img_path_list,
+            user_instruction,
+            action_single,
+            None,
+            {
+                "plan_actions": plan_actions,
+                "avg_obj_coord": str(avg_obj_coord),
+                "task_variation": self.env.current_task_variation,
+            },
+        )
+
+    def _memory_after_step(self, memory_result, img_path_list, reward, info):
+        if self.memory is not None and memory_result is not None:
+            self.memory.after_step(memory_result.pending, img_path_list, reward, info)
     
     def print_task_eval_results(self, filename):
         folder_path = f"{self.log_path}/results"
@@ -122,6 +149,8 @@ class EB_ManipulationEvaluator():
             user_instruction = self.env.episode_language_instruction
             print(f"Instruction: {user_instruction}")
             self.planner.reset()
+            if self.memory is not None:
+                self.memory.start_episode(user_instruction, self.env._current_episode_num)
             done = False
             reasoning_list = []
 
@@ -139,17 +168,22 @@ class EB_ManipulationEvaluator():
                     break
                 else:
                     for action_single in action[:min(self.env._max_episode_steps - self.env._current_step, len(action))]:
-                        obs, reward, done, info = self.env.step(action_single)
-                        print(f"Executed action: {action_single}, Task success: {info['task_success']}")
+                        memory_result = self._memory_before_step(img_path_list, user_instruction, action_single, action, avg_obj_coord)
+                        action_to_execute = memory_result.action if memory_result is not None else action_single
+                        obs, reward, done, info = self.env.step(action_to_execute)
+                        print(f"Executed action: {action_to_execute}, Task success: {info['task_success']}")
                         logger.debug(f"reward: {reward}")
                         logger.debug(f"terminate: {done}\n")
                         self.planner.update_info(info)
                         img_path_list = self.env.save_image(camera_views)
+                        self._memory_after_step(memory_result, img_path_list, reward, info)
                         for img_path in img_path_list:
                             if self.config['multistep']:
                                 image_history.append(img_path)
                         episode_info['reward'].append(reward)
                         episode_info['action_success'].append(info['action_success'])
+                        if memory_result is not None and memory_result.should_break_plan:
+                            break
                         if done:
                             break
                 
@@ -173,6 +207,8 @@ class EB_ManipulationEvaluator():
             episode_info['num_steps'] = self.env._current_step
             episode_info['planner_steps'] = self.planner.planner_steps
             episode_info['planner_output_error'] = self.planner.output_json_error
+            if self.memory is not None:
+                self.memory.augment_episode_info(episode_info)
             episode_info["episode_elapsed_seconds"] = info["episode_elapsed_seconds"]
             self.save_episode_metric(episode_info)
             self.save_planner_outputs(reasoning_list)
@@ -220,6 +256,10 @@ class EB_ManipulationEvaluator():
                                         multistep=self.config["multistep"],
                                         visual_icl=self.config["visual_icl"],
                                         tp=self.config["tp"])
+            if MemoryController is not None:
+                self.memory = MemoryController.from_env(self.env.log_path, "eb-man", self.eval_set, self.planner, self.config)
+            else:
+                self.memory = None
             self.evaluate()
             with open(os.path.join(self.log_path, 'config.txt'), 'w') as f:
                 f.write(str(self.config))

@@ -15,6 +15,11 @@ from embodiedbench.planner.custom_model import CustomModel
 from embodiedbench.evaluator.config.visual_icl_examples.eb_navigation.ebnav_visual_icl import create_example_json_list
 from embodiedbench.planner.planner_utils import template, template_lang
 from embodiedbench.main import logger
+try:
+    from memory.short_term import planner_short_term_enabled, short_term_prompt_suffix
+except Exception:
+    planner_short_term_enabled = None
+    short_term_prompt_suffix = None
 
 template = template
 template_lang = template_lang
@@ -74,6 +79,9 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             self.model = CustomModel(model_name, language_only)
         else:
             self.model = RemoteModel(model_name, model_type, language_only, tp=tp)
+        self.short_term_enabled = bool(planner_short_term_enabled and planner_short_term_enabled(language_only))
+        self.short_term_previous_obs = None
+        self.short_term_pending_obs = None
 
     
     def set_actions(self, actions):
@@ -134,6 +142,16 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             prompt += f"\n\n{self.following_prompt}"
 
         return prompt
+
+    def _append_short_term_prompt(self, prompt):
+        if not self.short_term_enabled or self.language_only or short_term_prompt_suffix is None:
+            return prompt
+        return prompt + short_term_prompt_suffix()
+
+    def _commit_pending_short_term_obs(self):
+        if self.short_term_pending_obs is not None:
+            self.short_term_previous_obs = self.short_term_pending_obs
+            self.short_term_pending_obs = None
     
 
     def get_message(self, image, prompt, messages=[]):
@@ -198,16 +216,31 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             }
         else:
             data_url = local_image_to_data_url(image_path=image)
-            current_message = {
-                "role": "user",
-                "content": [
+            content = []
+            if self.short_term_enabled and self.short_term_previous_obs is not None:
+                previous_data_url = local_image_to_data_url(image_path=self.short_term_previous_obs)
+                content.extend([
+                    {"type": "text", "text": "Previous observation before the last executed action:"},
                     {
                         "type": "image_url",
                         "image_url": {
-                            "url": data_url,
+                            "url": previous_data_url,
                         }
-                    }, 
-                    {"type": "text", "text": prompt}],
+                    },
+                    {"type": "text", "text": "Current observation:"},
+                ])
+            content.extend([
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": data_url,
+                    }
+                },
+                {"type": "text", "text": prompt},
+            ])
+            current_message = {
+                "role": "user",
+                "content": content,
             }
 
         messages = messages + [current_message]
@@ -221,6 +254,8 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
         self.episode_act_feedback = []
         self.planner_steps = 0
         self.output_json_error = 0
+        self.short_term_previous_obs = None
+        self.short_term_pending_obs = None
 
     def language_to_action(self, output_text):
         pattern = r'\*\*\d+\*\*'
@@ -279,6 +314,9 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             obs = observation # input image path
         
         prompt = self.process_prompt(user_instruction, prev_act_feedback=self.episode_act_feedback)
+        prompt = self._append_short_term_prompt(prompt)
+        if self.short_term_enabled and not self.language_only:
+            self.short_term_pending_obs = obs
         if self.model_type == 'custom':
             return self.act_custom(prompt, obs)
 
@@ -305,9 +343,19 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             out = self.model.respond(messages_to_send)
         except Exception as e:
             print(e)
-            if 'qwen' in self.model_name:
-                return -2,'''{"visual_state_description":"qwen model generate empty action due to inappropriate content check", "reasoning_and_reflection":"invalid json, random action",
-                   "language_plan":"invalid json, random action"}'''
+            if self.model_type != 'local':
+                sleep_time = 60
+            else:
+                sleep_time = 20
+            import time
+            time.sleep(sleep_time)
+            try:
+                out = self.model.respond(messages_to_send)
+            except Exception as retry_error:
+                print(retry_error)
+                self.output_json_error += 1
+                return -2,'''{"visual_state_description":"model connection failed after retry", "reasoning_and_reflection":"model connection failed after retry",
+                   "language_plan":"model connection failed after retry"}'''
 
         if self.chat_history:
             self.episode_messages.append(
@@ -333,7 +381,7 @@ You are supposed to output in JSON.{template_lang if self.language_only else tem
             info['action_id'],
             info['env_feedback']
         ])
+        self._commit_pending_short_term_obs()
 
 
         
-

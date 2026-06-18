@@ -15,6 +15,13 @@ from embodiedbench.evaluator.config.system_prompts import eb_navigation_system_p
 from embodiedbench.evaluator.config.eb_navigation_example import examples
 from embodiedbench.main import logger
 
+try:
+    from memory.gate.controller import MemoryController
+except ImportError:
+    if os.environ.get("EMBODIED_MEMORY_ENABLED") == "1":
+        raise
+    MemoryController = None
+
 system_prompt = eb_navigation_system_prompt
 examples = examples
 
@@ -28,6 +35,7 @@ class EB_NavigationEvaluator():
 
         self.env = None
         self.planner = None
+        self.memory = None
 
     def save_episode_metric(self, episode_info):
         episode_idx = self.env._current_episode_num if not len(self.env.selected_indexes) else self.env.selected_indexes[self.env._current_episode_num - 1] + 1
@@ -62,11 +70,46 @@ class EB_NavigationEvaluator():
                                            chat_history=self.config['chat_history'], language_only=self.config['language_only'], 
                                            multiview=self.config['multiview'], multistep = self.config['multistep'], 
                                            visual_icl = self.config['visual_icl'], truncate=self.config.get('truncate', False))
+
+            if MemoryController is not None:
+                self.memory = MemoryController.from_env(self.env.log_path, "eb-nav", self.eval_set, self.planner, self.config)
+            else:
+                self.memory = None
             
             self.evaluate()
             average_json_values(os.path.join(self.env.log_path, 'results'), selected_key = None)
             with open(os.path.join(self.env.log_path, 'config.txt'), 'w') as f:
                 f.write(str(self.config))
+
+    def _memory_before_step(self, img_path, user_instruction, action_single, plan_actions):
+        if self.memory is None:
+            return None
+        return self.memory.before_step(
+            img_path,
+            user_instruction,
+            action_single,
+            self.env.language_skill_set,
+            {"plan_actions": plan_actions},
+        )
+
+    def _memory_after_step(self, memory_result, img_path, reward, info):
+        if self.memory is not None and memory_result is not None:
+            self.memory.after_step(memory_result.pending, img_path, reward, info)
+
+    def _memory_after_guide_step(self, img_path, reward, info):
+        if self.memory is not None:
+            self.memory.after_step(None, img_path, reward, info)
+
+    def _memory_before_planner(self, img_path, user_instruction):
+        if self.memory is None or not hasattr(self.memory, "before_planner"):
+            return None
+        return self.memory.before_planner(img_path, user_instruction)
+
+    @staticmethod
+    def _reasoning_payload(reasoning):
+        if isinstance(reasoning, str):
+            return json.loads(reasoning)
+        return reasoning
 
     def evaluate(self):
         progress_bar = tqdm(total=self.env.number_of_episodes, desc="Episodes")
@@ -78,26 +121,48 @@ class EB_NavigationEvaluator():
             user_instruction = self.env.episode_language_instruction
             print(f"Instruction: {user_instruction}")
             self.planner.reset()
+            if self.memory is not None:
+                self.memory.start_episode(user_instruction, self.env._current_episode_num)
             done = False
             while not done:
                 try:
+                    guide_result = self._memory_before_planner(img_path, user_instruction)
+                    if guide_result is not None and not guide_result.should_use_planner:
+                        reasoning_to_use = self._reasoning_payload(guide_result.reasoning)
+                        obs, reward, done, info = self.env.step(guide_result.action, reasoning_to_use, 1)
+                        print(f"Guide Replay Action: {guide_result.action}, Task success: {info['task_success']}")
+                        logger.debug(f"reward: {reward}")
+                        logger.debug(f"terminate: {done}\n")
+                        self.planner.update_info(info)
+                        img_path = self.env.save_image(obs)
+                        self._memory_after_guide_step(img_path, reward, info)
+                        episode_info['reward'].append(reward)
+                        continue
+
                     action, reasoning = self.planner.act(img_path, user_instruction)
                     print(f"Planner Output Action: {action}")
-                    reasoning = json.loads(reasoning)
+                    reasoning = self._reasoning_payload(reasoning)
                     if type(action) == list:
                         for i, action_single in enumerate( action[:min(self.env._max_episode_steps - self.env._current_step + 1, len(action))] ):
+                            memory_result = self._memory_before_step(img_path, user_instruction, action_single, action)
+                            action_to_execute = memory_result.action if memory_result is not None else action_single
+                            reasoning_to_use = self._reasoning_payload(memory_result.reasoning) if memory_result is not None and memory_result.reasoning is not None else reasoning
                             if i==0:
-                                obs, reward, done, info = self.env.step(action_single,reasoning,1)
+                                obs, reward, done, info = self.env.step(action_to_execute, reasoning_to_use, 1)
                             else:
-                                obs, reward, done, info = self.env.step(action_single,reasoning,0)
-                            print(f"Executed action: {action_single}, Task success: {info['task_success']}")
+                                obs, reward, done, info = self.env.step(action_to_execute, reasoning_to_use, 0)
+                            print(f"Executed action: {action_to_execute}, Task success: {info['task_success']}")
                             logger.debug(f"reward: {reward}")
                             logger.debug(f"terminate: {done}\n")
                             self.planner.update_info(info)
                             img_path = self.env.save_image(obs)
+                            self._memory_after_step(memory_result, img_path, reward, info)
                             episode_info['reward'].append(reward)
 
                             if done==True:
+                                break
+
+                            if memory_result is not None and memory_result.should_break_plan:
                                 break
 
                             if info['last_action_success'] == 0:
@@ -105,12 +170,16 @@ class EB_NavigationEvaluator():
                                 print('invalid action, start replanning')
                                 break
                     else:
-                        obs, reward, done, info = self.env.step(action, reasoning, 1)
-                        print(f"Executed action: {action}, Task success: {info['task_success']}")
+                        memory_result = self._memory_before_step(img_path, user_instruction, action, action)
+                        action_to_execute = memory_result.action if memory_result is not None else action
+                        reasoning_to_use = self._reasoning_payload(memory_result.reasoning) if memory_result is not None and memory_result.reasoning is not None else reasoning
+                        obs, reward, done, info = self.env.step(action_to_execute, reasoning_to_use, 1)
+                        print(f"Executed action: {action_to_execute}, Task success: {info['task_success']}")
                         logger.debug(f"reward: {reward}")
                         logger.debug(f"terminate: {done}\n")
                         self.planner.update_info(info)
                         img_path = self.env.save_image(obs)
+                        self._memory_after_step(memory_result, img_path, reward, info)
                         episode_info['reward'].append(reward)
 
                 except Exception as e:
@@ -128,6 +197,8 @@ class EB_NavigationEvaluator():
             episode_info['num_steps'] = info["env_step"]
             episode_info['planner_steps'] = self.planner.planner_steps
             episode_info['planner_output_error'] = self.planner.output_json_error
+            if self.memory is not None:
+                self.memory.augment_episode_info(episode_info)
             # episode_info["num_invalid_actions"] = info["num_invalid_actions"]
             # episode_info["num_invalid_action_ratio"] = info["num_invalid_actions"] / info["env_step"]
             episode_info["episode_elapsed_seconds"] = info["episode_elapsed_seconds"]
@@ -170,6 +241,4 @@ if __name__ == '__main__':
     }
     evaluator = EB_NavigationEvaluator(config)
     evaluator.evaluate_main()
-
-
 

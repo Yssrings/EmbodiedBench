@@ -225,9 +225,45 @@ def local_image_to_data_url(image_path):
     return f"data:{mime_type};base64,{base64_encoded_data}"
 
 
+def _chat_history_text_budget_chars():
+    try:
+        return int(os.environ.get("EMBODIED_CHAT_HISTORY_TEXT_BUDGET_CHARS", "4000"))
+    except Exception:
+        return 4000
+
+
+def _truncate_history_text(text_items, budget_chars):
+    if budget_chars <= 0:
+        return []
+    remaining = budget_chars
+    kept_reversed = []
+    for message_index, content_item in reversed(text_items):
+        text = content_item.get("text", "")
+        if len(text) > remaining:
+            if remaining <= 0:
+                break
+            marker = "[truncated]\n"
+            if remaining > len(marker):
+                text = marker + text[-(remaining - len(marker)):]
+            else:
+                text = text[-remaining:]
+            remaining = 0
+        else:
+            remaining -= len(text)
+        processed_content_item = content_item.copy()
+        processed_content_item["text"] = text
+        kept_reversed.append((message_index, processed_content_item))
+        if remaining <= 0:
+            break
+    return list(reversed(kept_reversed))
+
+
 def truncate_message_prompts(message_history: list):
     """
-    Traverse the message list and truncate the part before "------------" in the text content of all messages except the last one
+    Keep the current prompt unchanged, and compress chat history into text only.
+    Historical images are intentionally dropped so that chat_history does not
+    exceed the multimodal image budget. Historical text is kept within a
+    character budget, preferring newer messages.
     
     Args:
         message_history: Message list, each message contains role and content
@@ -238,42 +274,29 @@ def truncate_message_prompts(message_history: list):
     if not message_history:
         return message_history
         
-    # Create a deep copy to avoid modifying the original data
+    history_text_items = []
+    for i, message in enumerate(message_history[:-1]):
+        for content_item in message.get("content", []):
+            if content_item.get("type") != "text":
+                continue
+            text_content = content_item.get("text", "")
+            if "----------" in text_content:
+                text_content = text_content.split("----------", 1)[1]
+            processed_content_item = content_item.copy()
+            processed_content_item["text"] = text_content
+            history_text_items.append((i, processed_content_item))
+
+    kept_history_text = _truncate_history_text(history_text_items, _chat_history_text_budget_chars())
+    text_by_message = {}
+    for message_index, content_item in kept_history_text:
+        text_by_message.setdefault(message_index, []).append(content_item)
+
     processed_messages = []
-    
-    # Process all messages except the last one
-    for i, message in enumerate(message_history):
-        if i == len(message_history) - 1:
-            # Keep the last message unchanged
-            processed_messages.append(message)
-        else:
-            # Process current message
-            processed_message = {
-                "role": message.get("role", ""),
-                "content": []
-            }
-            
-            # Traverse content list
-            for content_item in message.get("content", []):
-                if content_item.get("type") == "text":
-                    # Process text type content
-                    text_content = content_item.get("text", "")
-                    
-                    # Look for "----------" separator
-                    if "----------" in text_content:
-                        # Truncate content before separator, keep content after separator
-                        truncated_text = text_content.split("----------")[1]
-                    else:
-                        # If no separator found, keep original text
-                        truncated_text = text_content
-                        
-                    processed_content_item = content_item.copy()
-                    processed_content_item["text"] = truncated_text
-                    processed_message["content"].append(processed_content_item)
-                else:
-                    # Directly copy non-text type content
-                    processed_message["content"].append(content_item.copy())
-            
-            processed_messages.append(processed_message)
-    
+    for i, message in enumerate(message_history[:-1]):
+        content = text_by_message.get(i, [])
+        if not content:
+            continue
+        processed_messages.append({"role": message.get("role", ""), "content": content})
+
+    processed_messages.append(copy.deepcopy(message_history[-1]))
     return processed_messages

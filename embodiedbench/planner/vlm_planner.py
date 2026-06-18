@@ -10,6 +10,11 @@ from embodiedbench.planner.planner_utils import local_image_to_data_url, templat
 from embodiedbench.planner.remote_model import RemoteModel
 from embodiedbench.planner.custom_model import CustomModel
 from embodiedbench.main import logger
+try:
+    from memory.short_term import planner_short_term_enabled, short_term_prompt_suffix
+except Exception:
+    planner_short_term_enabled = None
+    short_term_prompt_suffix = None
 
 class VLMPlanner():
     def __init__(self, model_name, model_type, actions, system_prompt, examples, n_shot=0, obs_key='head_rgb', 
@@ -34,6 +39,9 @@ class VLMPlanner():
         self.language_only = language_only
         self.kwargs = kwargs
         self.action_key = kwargs.pop('action_key', 'action_id')
+        self.short_term_enabled = bool(planner_short_term_enabled and planner_short_term_enabled(language_only))
+        self.short_term_previous_obs = None
+        self.short_term_pending_obs = None
     
     def set_actions(self, actions):
         self.actions = actions
@@ -93,6 +101,16 @@ class VLMPlanner():
             else:
                 prompt += f'''\n\n Considering the above interaction history and the current image state, to achieve the human instruction: '{user_instruction}', you are supposed to output in json. You need to describe current visual state from the image, summarize interaction history {'and environment feedback ' if self.use_feedback else ''}and reason why the last action or plan failed and did not finish the task, output your new plan to achieve the goal from current state. At the end, output the excutable plan with action ids(0 ~ {len(self.actions)-1}) from the available actions.'''
         return prompt
+
+    def _append_short_term_prompt(self, prompt):
+        if not self.short_term_enabled or self.language_only or short_term_prompt_suffix is None:
+            return prompt
+        return prompt + short_term_prompt_suffix()
+
+    def _commit_pending_short_term_obs(self):
+        if self.short_term_pending_obs is not None:
+            self.short_term_previous_obs = self.short_term_pending_obs
+            self.short_term_pending_obs = None
     
 
     def get_message(self, image, prompt, messages=[]):
@@ -124,7 +142,15 @@ class VLMPlanner():
                             }})
             else:
                 data_url = local_image_to_data_url(image_path=image_path)
-                content = [{ "type": "image_url", "image_url": { "url": data_url,}}, {"type": "text", "text": prompt}]
+                content = []
+                if self.short_term_enabled and self.short_term_previous_obs is not None:
+                    previous_data_url = local_image_to_data_url(image_path=self.short_term_previous_obs)
+                    content.extend([
+                        {"type": "text", "text": "Previous observation before the last executed action:"},
+                        {"type": "image_url", "image_url": {"url": previous_data_url}},
+                        {"type": "text", "text": "Current observation:"},
+                    ])
+                content.extend([{ "type": "image_url", "image_url": { "url": data_url,}}, {"type": "text", "text": prompt}])
 
             return messages + [
                 {
@@ -139,6 +165,8 @@ class VLMPlanner():
         self.episode_act_feedback = []
         self.planner_steps = 0
         self.output_json_error = 0
+        self.short_term_previous_obs = None
+        self.short_term_pending_obs = None
 
     def language_to_action(self, output_text):
         pattern = r'\*\*\d+\*\*'
@@ -198,6 +226,9 @@ class VLMPlanner():
             obs = observation # input image path
         
         prompt = self.process_prompt(user_instruction, prev_act_feedback=self.episode_act_feedback)
+        prompt = self._append_short_term_prompt(prompt)
+        if self.short_term_enabled and not self.language_only:
+            self.short_term_pending_obs = obs
         # some models do not support json scheme, add style into prompt
         if 'claude' in self.model_name or 'InternVL' in self.model_name or 'Qwen2-VL' in self.model_name or 'Qwen2.5-VL' in self.model_name or 'Qwen3-VL' in self.model_name or self.model_type == 'custom':
             prompt = prompt + template_lang if self.language_only else prompt + template
@@ -257,6 +288,7 @@ class VLMPlanner():
             info['action_id'],
             info['env_feedback']
         ])
+        self._commit_pending_short_term_obs()
 
 
         

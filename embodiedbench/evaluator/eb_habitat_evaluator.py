@@ -10,11 +10,20 @@ from embodiedbench.evaluator.evaluator_utils import load_saved_data, update_conf
 from embodiedbench.evaluator.config.system_prompts import habitat_system_prompt
 from embodiedbench.main import logger
 
+try:
+    from memory.gate.controller import MemoryController
+except ImportError:
+    if os.environ.get("EMBODIED_MEMORY_ENABLED") == "1":
+        raise
+    MemoryController = None
+
 link_path = os.path.join(os.path.dirname(__file__), '../envs/eb_habitat/data')
+if os.path.islink('data') and os.path.abspath(os.path.realpath('data')) != os.path.abspath(os.path.realpath(link_path)):
+    os.unlink('data')
 try:
     os.symlink(link_path, 'data')
 except FileExistsError:
-    pass 
+    pass
 
 
 example_path = os.path.join(os.path.dirname(__file__), 'config/habitat_examples.json')
@@ -30,6 +39,7 @@ class EB_HabitatEvaluator():
         self.env = None
         self.planner = None
         self.system_prompt = system_prompt
+        self.memory = None
 
     def check_config_valid(self):
         if self.config['multistep'] + self.config['chat_history'] > 1:
@@ -69,10 +79,30 @@ class EB_HabitatEvaluator():
                                                  chat_history=self.config['chat_history'], language_only=self.config['language_only'], 
                                                  use_feedback=self.config.get('env_feedback', True), multistep=self.config.get('multistep', 0), tp=self.config.get('tp', 1))
 
+            if MemoryController is not None:
+                self.memory = MemoryController.from_env(self.env.log_path, "eb-hab", self.eval_set, self.planner, self.config)
+            else:
+                self.memory = None
+
             self.evaluate()
             average_json_values(os.path.join(self.env.log_path, 'results'), output_file='summary.json')
             with open(os.path.join(self.env.log_path, 'config.txt'), 'w') as f:
                 f.write(str(self.config))
+
+    def _memory_before_step(self, img_path, user_instruction, action_single, plan_actions):
+        if self.memory is None:
+            return None
+        return self.memory.before_step(
+            img_path,
+            user_instruction,
+            action_single,
+            self.env.language_skill_set,
+            {"plan_actions": plan_actions},
+        )
+
+    def _memory_after_step(self, memory_result, img_path, reward, info):
+        if self.memory is not None and memory_result is not None:
+            self.memory.after_step(memory_result.pending, img_path, reward, info)
 
     def evaluate(self):
         progress_bar = tqdm(total=self.env.number_of_episodes, desc="Episodes")
@@ -85,6 +115,8 @@ class EB_HabitatEvaluator():
             print(f"Instruction: {user_instruction}")
 
             self.planner.reset()
+            if self.memory is not None:
+                self.memory.start_episode(user_instruction, self.env._current_episode_num)
             done = False
             while not done:
                 try: 
@@ -128,29 +160,39 @@ class EB_HabitatEvaluator():
                     # multiple actions
                     if type(action) == list:
                         for action_single in action[:min(self.env._max_episode_steps - self.env._current_step, len(action))]:
-                            obs, reward, done, info = self.env.step(action_single, reasoning=reasoning)
-                            action_str = action_single if type(action_single) == str else self.env.language_skill_set[action_single]
+                            memory_result = self._memory_before_step(img_path, user_instruction, action_single, action)
+                            action_to_execute = memory_result.action if memory_result is not None else action_single
+                            reasoning_to_use = memory_result.reasoning if memory_result is not None and memory_result.reasoning is not None else reasoning
+                            obs, reward, done, info = self.env.step(action_to_execute, reasoning=reasoning_to_use)
+                            action_str = action_to_execute if type(action_to_execute) == str else self.env.language_skill_set[action_to_execute]
                             print(f"Executed action: {action_str}, Task success: {info['task_success']}")
                             logger.debug(f"reward: {reward}")
                             logger.debug(f"terminate: {done}\n")
                             
                             self.planner.update_info(info)
                             img_path = self.env.save_image(obs)
+                            self._memory_after_step(memory_result, img_path, reward, info)
                             episode_info['reward'].append(reward)
                             episode_info['num_invalid_actions'] += (info['last_action_success'] == 0)
+                            if memory_result is not None and memory_result.should_break_plan:
+                                break
                             if done or info['last_action_success'] == 0:
                                 # stop or replanning
                                 print("Invalid action or task complete. If invalid then Replanning.")
                                 break
                     else:
-                        obs, reward, done, info = self.env.step(action, reasoning=reasoning)
-                        action_str = action if type(action) == str else self.env.language_skill_set[action]
+                        memory_result = self._memory_before_step(img_path, user_instruction, action, action)
+                        action_to_execute = memory_result.action if memory_result is not None else action
+                        reasoning_to_use = memory_result.reasoning if memory_result is not None and memory_result.reasoning is not None else reasoning
+                        obs, reward, done, info = self.env.step(action_to_execute, reasoning=reasoning_to_use)
+                        action_str = action_to_execute if type(action_to_execute) == str else self.env.language_skill_set[action_to_execute]
                         print(f"Executed action: {action_str}, Task success: {info['task_success']}")
                         logger.debug(f"reward: {reward}")
                         logger.debug(f"terminate: {done}\n")
                             
                         self.planner.update_info(info)
                         img_path = self.env.save_image(obs)
+                        self._memory_after_step(memory_result, img_path, reward, info)
                         episode_info['reward'].append(reward)
                         episode_info['num_invalid_actions'] += (info['last_action_success'] == 0)
                 
@@ -167,6 +209,8 @@ class EB_HabitatEvaluator():
             episode_info['num_steps'] = info["env_step"]
             episode_info['planner_steps'] = self.planner.planner_steps
             episode_info['planner_output_error'] = self.planner.output_json_error
+            if self.memory is not None:
+                self.memory.augment_episode_info(episode_info)
             episode_info["num_invalid_actions"] = episode_info['num_invalid_actions']
             episode_info["num_invalid_action_ratio"] = episode_info['num_invalid_actions'] / info["env_step"] if info['env_step'] > 0 else 0
             episode_info["episode_elapsed_seconds"] = info.get("episode_elapsed_seconds", time.time() - self.env._episode_start_time)
@@ -223,5 +267,3 @@ if __name__ == '__main__':
         print(f"Error: The symbolic link {link_path} does not exist.")
     except OSError as e:
         print(f"Error: {e}")
-
-

@@ -43,6 +43,19 @@ ValidEvalSets = [
         'spatial_relationship', 'visual_appearance', 'long_horizon'
     ] 
 
+
+def ensure_habitat_data_link():
+    package_data_path = os.path.join(os.path.dirname(__file__), 'data')
+    cwd_data_path = os.path.abspath('data')
+    if os.path.islink(cwd_data_path):
+        current_target = os.path.abspath(os.path.realpath(cwd_data_path))
+        expected_target = os.path.abspath(os.path.realpath(package_data_path))
+        if current_target != expected_target:
+            os.unlink(cwd_data_path)
+    if not os.path.exists(cwd_data_path):
+        os.symlink(package_data_path, cwd_data_path)
+
+
 def add_receptacle(string, skill):
     if 'table_0' in skill[1][0]:
         string += 'table ' + skill[1][0].split('table_0')[1]
@@ -113,6 +126,7 @@ class EBHabEnv(gym.Env):
         """
         Initialize the HabitatRearrange environment.
         """
+        ensure_habitat_data_link()
         # load config
         hydra.core.global_hydra.GlobalHydra.instance().clear()
         self.config = habitat.get_config(HABITAT_CONFIG_PATH)

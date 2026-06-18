@@ -13,6 +13,12 @@ from embodiedbench.planner.planner_config.generation_guide_manip import llm_gene
 from embodiedbench.planner.planner_utils import convert_format_2claude, convert_format_2gemini, ActionPlan_1, ActionPlan, ActionPlan_lang, \
                                              ActionPlan_1_manip, ActionPlan_manip, ActionPlan_lang_manip, fix_json
 
+try:
+    from memory.core.verbose_logger import log_vlm_io
+except ImportError:
+    def log_vlm_io(kind, model_name, messages, output):
+        return None
+
 temperature = 0
 max_completion_tokens = int(os.environ.get("EMBODIED_MAX_COMPLETION_TOKENS", "128"))
 remote_url = os.environ.get('remote_url')
@@ -75,45 +81,112 @@ class RemoteModel:
 
     def respond(self, message_history: list):
         if self.model_type == 'local':
-            return self._call_local(message_history)
+            out = self._call_local(message_history)
         else:
             if "claude" in self.model_name:
-                return self._call_claude(message_history)
+                out = self._call_claude(message_history)
             elif "gemini" in self.model_name:
-                return self._call_gemini(message_history)
+                out = self._call_gemini(message_history)
             elif "gpt" in self.model_name:
-                return self._call_gpt(message_history)
+                out = self._call_gpt(message_history)
             elif 'qwen' in self.model_name:
-                return self._call_gpt(message_history)
+                out = self._call_gpt(message_history)
             elif "Qwen3-VL" in self.model_name:
-                return self._call_qwen7b(message_history)
+                out = self._call_qwen7b(message_history)
             elif "Qwen2-VL-7B-Instruct" in self.model_name:
-                return self._call_qwen7b(message_history)
+                out = self._call_qwen7b(message_history)
             elif "Qwen2.5-VL-7B-Instruct" in self.model_name:
-                return self._call_qwen7b(message_history)
+                out = self._call_qwen7b(message_history)
             elif "Qwen2-VL-72B-Instruct" in self.model_name:
-                return self._call_qwen72b(message_history)
+                out = self._call_qwen72b(message_history)
             elif "Qwen2.5-VL-72B-Instruct" in self.model_name:
-                return self._call_qwen72b(message_history)
+                out = self._call_qwen72b(message_history)
             elif "Llama-3.2-11B-Vision-Instruct" in self.model_name:
-                return self._call_llama11b(message_history)
+                out = self._call_llama11b(message_history)
             elif "meta-llama/Llama-3.2-90B-Vision-Instruct" in self.model_name:
-                return self._call_qwen72b(message_history)
+                out = self._call_qwen72b(message_history)
             elif "90b-vision-instruct" in self.model_name:
-                return self._call_llama90(message_history)
+                out = self._call_llama90(message_history)
             elif "OpenGVLab/InternVL" in self.model_name:
-                return self._call_intern38b(message_history)
+                out = self._call_intern38b(message_history)
             # elif "OpenGVLab/InternVL2_5-38B" in self.model_name:
             #     return self._call_intern38b(message_history)
             # elif "OpenGVLab/InternVL2_5-78B" in self.model_name:
             #     return self._call_intern38b(message_history)
             else:
                 raise ValueError(f"Unsupported model name: {self.model_name}")
+        log_vlm_io("planner", self.model_name, message_history, out)
+        return out
 
-    def _completion_token_kwargs(self):
+    def respond_unstructured(
+        self,
+        message_history: list,
+        response_format=None,
+        max_tokens_override=None,
+    ):
+        if self.model_type == 'local':
+            gen_kwargs = {
+                "temperature": temperature,
+                "max_new_tokens": max_tokens_override or max_completion_tokens,
+            }
+            if response_format is not None:
+                gen_kwargs["response_format"] = response_format
+            response = self.model(message_history, gen_config=GenerationConfig(**gen_kwargs))
+            out = response.text
+            log_vlm_io("memory_gate", self.model_name, message_history, out)
+            return out
+
+        request_messages = message_history
+        if "claude" in self.model_name:
+            if not self.language_only:
+                request_messages = convert_format_2claude(message_history)
+            response = self.model.messages.create(
+                model=self.model_name,
+                max_tokens=max_tokens_override or max_completion_tokens,
+                temperature=temperature,
+                messages=request_messages,
+            )
+            out = response.content[0].text
+            log_vlm_io("memory_gate", self.model_name, message_history, out)
+            return out
+
+        if not self.language_only and self._needs_gemini_image_format():
+            request_messages = convert_format_2gemini(message_history)
+
+        kwargs = {
+            "model": self._chat_model_name(),
+            "messages": request_messages,
+            **self._temperature_kwargs(),
+            **self._completion_token_kwargs(max_tokens_override),
+        }
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+
+        response = self.model.chat.completions.create(**kwargs)
+        out = response.choices[0].message.content
+        log_vlm_io("memory_gate", self.model_name, message_history, out)
+        return out
+
+    def _chat_model_name(self):
+        if "90b-vision-instruct" in self.model_name:
+            return "accounts/fireworks/models/llama-v3p2-90b-vision-instruct"
+        return self.model_name
+
+    def _needs_gemini_image_format(self):
+        return (
+            "gemini" in self.model_name
+            or "Qwen3-VL" in self.model_name
+            or "Qwen2-VL" in self.model_name
+            or "Qwen2.5-VL" in self.model_name
+            or "Llama-3.2-11B-Vision-Instruct" in self.model_name
+            or "meta-llama/Llama-3.2-90B-Vision-Instruct" in self.model_name
+        )
+
+    def _completion_token_kwargs(self, max_tokens=None):
+        token_count = max_tokens or max_completion_tokens
         if self.model_name.startswith("gpt-5"):
-            return dict(max_completion_tokens=max_completion_tokens)
-        return dict(max_tokens=max_completion_tokens)
+            return dict(max_completion_tokens=token_count)
+        return dict(max_tokens=token_count)
 
     def _temperature_kwargs(self):
         if self.model_name.startswith("gpt-5"):
